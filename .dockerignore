@@ -76,3 +76,4 @@ docker-compose*
 
 # Стенд замеров (Spark) — в образ не входит
 benchmark/
+_localonly/

@@ -1,7 +1,8 @@
 # Dockerfile — основной образ up-and-run-stt: инференс на ONNX Runtime, без PyTorch.
 # ONNX-веса НЕ запечены в образ: скачиваются при первом старте с HF Hub
 # (GIGAAM_ONNX_BASE_URL, по умолчанию vvpreo/gigaam-v3-onnx) в том gigaam-models.
-# Токенизаторы e2e-моделей — с CDN SberDevices.
+# Токенизаторы e2e-моделей — с CDN SberDevices. Веса GigaAM-v4 лежат отдельно
+# (GIGAAM_V4_ONNX_BASE_URL) и качаются, только если v4 включена в GIGAAM_MODELS.
 # PyTorch-вариант для конвертации весов и сверки — Dockerfile.torch.
 #
 # Сборка многостадийная: зависимости ставит uv в стадии builder, в финальный

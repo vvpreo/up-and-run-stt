@@ -28,7 +28,10 @@ INFERENCE_BACKEND = os.getenv("INFERENCE_BACKEND", "torch").lower()
 # при необходимости) и держатся в RAM (~1.4 ГБ каждая). Конкретная модель
 # для инференса выбирается полем `model` в запросе; ПЕРВАЯ в списке — модель
 # по умолчанию (используется для 'whisper-1', пустого или неизвестного имени).
-# Известные варианты: v3_e2e_ctc, v3_e2e_rnnt, v3_ctc, v3_rnnt.
+# Известные варианты: v3_e2e_ctc, v3_e2e_rnnt, v3_ctc, v3_rnnt и GigaAM-v4:
+# v4_e2e_ctc, v4_ctc, v4_e2e_rnnt, v4_rnnt (русский + английский). У v4 одна
+# загруженная модель даёт сразу оба текста — с пунктуацией (e2e) и сырой:
+# `v4_e2e_ctc` и `v4_ctc` делят одни веса, второе имя памяти не стоит.
 # GIGAAM_MODEL (единственное число) поддерживается как алиас для docker run.
 _models_raw = os.getenv("GIGAAM_MODELS") or os.getenv("GIGAAM_MODEL") or "v3_e2e_ctc"
 GIGAAM_MODELS = [m.strip() for m in _models_raw.split(",") if m.strip()]
@@ -39,9 +42,27 @@ DEFAULT_MODEL = GIGAAM_MODELS[0]
 # Все валидные имена вариантов GigaAM (для отличения «опечатка/чужая модель»
 # от «известная, но не включённая на этом инстансе»).
 KNOWN_GIGAAM_VARIANTS = {
+    "v4_e2e_ctc", "v4_e2e_rnnt", "v4_ctc", "v4_rnnt",
     "v3_e2e_ctc", "v3_e2e_rnnt", "v3_ctc", "v3_rnnt",
     "v2_ctc", "v2_rnnt", "v1_ctc", "v1_rnnt",
 }
+
+
+
+def weight_family(name: str) -> str:
+    """
+    Набор весов, которому принадлежит имя модели. У v3 каждое имя — свои веса;
+    у v4 головы e2e и raw живут на одном энкодере (v4_e2e_ctc + v4_ctc -> v4_ctc).
+    """
+    if name.startswith("v4_"):
+        return "v4_rnnt" if name.endswith("rnnt") else "v4_ctc"
+    return name
+
+
+def weight_sets() -> int:
+    """Сколько разных наборов весов держит инстанс (для деления бюджета памяти)."""
+    return len({weight_family(m) for m in GIGAAM_MODELS})
+
 
 # Maximum audio duration (seconds) considered "short" for GigaAM `.transcribe()`.
 # For longer audio the service will split the audio into chunks and transcribe each chunk
@@ -115,6 +136,21 @@ STREAM_PARTIAL_INTERVAL_MS = int(os.getenv("STREAM_PARTIAL_INTERVAL_MS", "500"))
 STREAM_PARTIAL_GUARD_MS = int(os.getenv("STREAM_PARTIAL_GUARD_MS", "500"))
 # Сколько аудио должно накопиться во фразе до первого черновика
 STREAM_PARTIAL_MIN_SEC = float(os.getenv("STREAM_PARTIAL_MIN_SEC", "0.6"))
+
+# --- Потоковые черновики (GigaAM-v4) ----------------------------------------
+# v4 умеет настоящий потоковый режим: каждый кусок звука проходит через
+# энкодер один раз, состояние сохраняется между кусками. Черновики тогда не
+# перераспознают фразу на каждый тик — цена не растёт с длиной фразы, и режим
+# становится посильным для CPU. Финальный текст фразы по-прежнему считается
+# отдельным проходом с полным контекстом (он точнее потокового).
+#   auto  — потоковые черновики, если модель сессии — v4 (по умолчанию);
+#   false — всегда прежний способ (перераспознавание фразы), как у v3.
+STREAM_NATIVE = os.getenv("STREAM_NATIVE", "auto").lower()
+# Шаг потокового энкодера, мс: 160 | 320 | 640. Меньше — быстрее появляются
+# слова, но хуже точность черновика и выше нагрузка (у шага большая постоянная
+# цена). auto = 320 на GPU, 640 на CPU. Клиент переопределяет query-параметром
+# `context_ms`.
+STREAM_CONTEXT_MS = os.getenv("STREAM_CONTEXT_MS", "auto").lower()
 
 # Chunk size (seconds) used when splitting long audio into fixed-size chunks for repeated
 # calls to `model.transcribe()`. Configure via env vars:

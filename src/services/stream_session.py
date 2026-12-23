@@ -59,6 +59,8 @@ class Phrase:
     duration_sec: float
     forced: bool               # закрыта по лимиту длины, а не по паузе
     phrase_id: int = 0         # номер фразы в сессии (PhraseSegmenter.phrase_id на момент закрытия)
+    mid_sentence: bool = False  # срезана посреди предложения (точка в конце финала — артефакт)
+    continues_previous: bool = False  # продолжает предложение предыдущей фразы (начало — со строчной)
 
 
 class PhraseSegmenter:

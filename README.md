@@ -350,10 +350,27 @@ as deltas. `completed.transcript` is authoritative: if the model revised words i
 had already sent — numbers being normalised («двадцать пять» → «25»), a name
 fixed by later context — deltas for that phrase stop and the client should
 replace the accumulated text with the transcript. Re-decoding costs one model
-pass per tick, so it is on only when the model runs on a GPU
+pass per tick, so with a v3 model it is on only when the model runs on a GPU
 (`STREAM_PARTIALS=auto`); on a CPU a phrase arrives as a single delta with the
 whole text, like `whisper-1`. Measured on a GTX 1050 Ti: the first words ~1 s
 after speech starts, ~70 ms of inference per tick.
+
+**Streaming drafts with GigaAM-v4.** A v4 model can recognise speech as a
+stream: it keeps state between chunks and processes each piece of audio once, so
+drafts no longer re-decode the open phrase and their cost does not grow with its
+length. With a v4 model selected, drafts are therefore on by default **on a CPU
+too**. The draft only ever appends — every word but the last one (which may
+still be growing) is sent as a delta, and there are no rewrites. The streaming
+hypothesis is less accurate than a full-context pass (see
+[`docs/V4_EVALUATION.md`](docs/V4_EVALUATION.md)), so the final text of a phrase
+still comes from a separate full-context pass and stays authoritative in
+`completed`. The encoder step is `STREAM_CONTEXT_MS` = `160`, `320` or `640`
+(default: 640 on a CPU, 320 on a GPU): a shorter step shows words sooner, but
+drafts get less accurate and cost more — a step has a large fixed cost. Measured
+on the reference CPU, one live session with v4 drafts takes about 0.7 of a core
+at 640 ms and 1.0 at 160 ms (0.35 without drafts); re-decoding drafts with a v3
+model took 1.8 cores.
+`STREAM_NATIVE=false` switches v4 back to re-decoding.
 
 #### Extensions (opt-in)
 
@@ -365,6 +382,7 @@ never sees the extra events.
 | `tentative=true` | Adds `x.transcription.tentative` `{item_id, committed, tentative, rewrite, changed_from}` on every draft tick: the committed text of the open phrase, its **unstable tail** (the part that may still change — render it as provisional), and whether committed words were just rewritten and from which word. |
 | `emotions=true` | Adds `phrase.emotion` `{item_id, dominant, emotions}` after each phrase's `completed`. The emotion model loads on first use and runs on the CPU by default (`EMO_DEVICE=cpu\|cuda\|auto`): ~1 GB does not fit next to two ASR models on a 4 GB card. |
 | `partials=true\|false` | Force word-by-word deltas on or off for this session, overriding `STREAM_PARTIALS`. |
+| `context_ms=160\|320\|640` | Step of the streaming encoder for this session (GigaAM-v4 models only), overriding `STREAM_CONTEXT_MS`. |
 
 Not implemented: model responses (`response.*`), audio output, ephemeral client
 secrets.
@@ -486,6 +504,25 @@ With `MODEL_WORKERS > 1` the pool serves the default model only.
 | `v3_e2e_rnnt` | yes | End-to-end, claimed best quality, slower. |
 | `v3_ctc` | no | No punctuation, fast — a fallback for interactive dictation. |
 | `v3_rnnt` | no | No punctuation, RNNT. |
+| `v4_e2e_rnnt` | yes | **GigaAM-v4**, Russian + English. Most accurate variant in the service. |
+| `v4_e2e_ctc` | yes | GigaAM-v4, CTC head. Same speed class; can garble digits on fast, unclear speech. |
+| `v4_rnnt`, `v4_ctc` | no | GigaAM-v4, raw lowercase text. |
+
+**GigaAM-v4** (released by SberDevices in November 2026) is opt-in: add its names
+to `GIGAAM_MODELS`. What is different about it:
+
+- **Two heads, one set of weights.** A v4 model produces both texts at once, so
+  `v4_e2e_rnnt` and `v4_rnnt` (or the CTC pair) are the same loaded model:
+  listing both names costs no extra memory.
+- **Russian and English.** English words inside Russian speech come out in Latin
+  script («YouTube», «Full HD»).
+- **Native streaming** for live dictation — see
+  [Live dictation](#live-dictation--websocket-v1realtime-openai-realtime).
+- On our measurements it makes 26–33 % fewer errors than the v3 e2e variants on
+  Russian at the same speed; numbers and caveats are in
+  [`docs/V4_EVALUATION.md`](docs/V4_EVALUATION.md).
+
+> v4 has been verified on **CPU only**. It has not been run on a GPU yet.
 
 Changing the set **without rebuilding the image**: edit `GIGAAM_MODELS` in
 `docker-compose.yml`, then run `docker compose up -d --force-recreate`.
@@ -505,6 +542,11 @@ restarts and image rebuilds.
   (override with `GIGAAM_ONNX_BASE_URL`); tokenizers come from the SberDevices CDN.
   All over plain HTTPS, no tokens involved.
 - Size: an fp32 model is ≈ 845 MB (int8 variants ≈ 215 MB — `GIGAAM_ONNX_VARIANT=.int8`).
+- GigaAM-v4 files (`v4_ctc_dynamic*`, `v4_rnnt_dynamic*`, ≈ 915 MB per family,
+  int8 ≈ 240 MB) are fetched only when a v4 name is in `GIGAAM_MODELS`, from
+  [`vvpreo/gigaam-v4-onnx`](https://huggingface.co/vvpreo/gigaam-v4-onnx) on the
+  Hugging Face Hub (override with `GIGAAM_V4_ONNX_BASE_URL`). They are produced by
+  `scripts/convert_onnx.py --variants v4_ctc,v4_rnnt` (see its header).
 
 Inspect the volume contents:
 
@@ -616,12 +658,15 @@ For plain `curl`, see the [API](#api) section above (both `/v1/...` and `/stt/as
 
 ---
 
-## Russian quality evaluation
+## Quality evaluation
 
-WER/CER measurements plus RTF and RAM on a Russian dataset, and a comparison of the
-model variants, are in [`docs/RU_QUALITY.md`](docs/RU_QUALITY.md). The benchmark
-tooling was removed from the project (it was trimmed down to a working minimum);
-the results are preserved in the report.
+- **GigaAM-v4 against v3** — WER on 1000 clips from five open sets (Russian and
+  English), streaming quality, speed and memory on a CPU:
+  [`docs/V4_EVALUATION.md`](docs/V4_EVALUATION.md). The tooling that produced it
+  lives in [`benchmark/quality/`](benchmark/quality/README.md) and runs the same
+  engine code as the image.
+- **GigaAM-v3 on FLEURS** — the earlier report, WER/CER plus RTF and RAM:
+  [`docs/RU_QUALITY.md`](docs/RU_QUALITY.md).
 
 ---
 
@@ -654,6 +699,12 @@ format, the size limit (`413`), backpressure (`429`), and event-loop liveness du
 transcription. To point them at a different service address, use `STT_BASE_URL` /
 `STT_AUTH_TOKEN`.
 
+`tests/test_v4.py` covers the GigaAM-v4 models and streaming drafts; it runs only
+against an instance that has a v4 name in `GIGAAM_MODELS` and is skipped
+otherwise. `tests/test_v4_core.py` and `tests/test_stabilizer.py` are pure unit
+tests that need no service (`test_v4_core.py` needs numpy, so run it from the
+project environment: `.venv/bin/python -m pytest tests/test_v4_core.py`).
+
 ## Troubleshooting
 
 - **`/health` stays at `model_loaded: false` for a long time** — the first start
@@ -672,3 +723,5 @@ transcription. To point them at a different service address, use `STT_BASE_URL` 
   OAITT server. This fork and `haiodo/oaitt` are MIT (see `LICENSE`; the Andrey
   Sobolev copyright is preserved).
 - `gigaam` (vendored under `vendor/gigaam`) — MIT, SberDevices.
+- `benchmark/quality/word_substitutions.tsv` — from the GigaAM repository
+  (MIT, SberDevices): Russian spellings of English words, used to normalise WER.

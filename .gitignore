@@ -24,3 +24,6 @@ benchmark/read-aloud/audio/
 
 # иконки стендов — артефакт сборки (scripts/gen_icons.py)
 src/static/icons/generated/
+
+# локальные данные для разработки (наборы для замеров и пр.) — не в git
+_localonly/

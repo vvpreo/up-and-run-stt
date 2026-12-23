@@ -405,7 +405,9 @@ def test_nonstop_speech_is_cut_at_word_boundaries(base_url, rt_url, token, pcm24
     """
     auth = {"Authorization": f"Bearer {token}"} if token else {}
     limits = requests.get(f"{base_url}/v1/realtime", headers=auth, timeout=10).json()["limits"]
-    if requests.get(f"{base_url}/health", timeout=10).json().get("device") != "cuda":
+    health = requests.get(f"{base_url}/health", timeout=10).json()
+    # Черновики по умолчанию включены на GPU и у моделей GigaAM-v4 (потоковые)
+    if health.get("device") != "cuda" and not str(health.get("default_model", "")).startswith("v4_"):
         pytest.skip("drafts are off by default on CPU; the soft cut needs them")
 
     events = asyncio.run(_run(rt_url, token, pcm24_long, realtime=True, update=NO_VAD))
@@ -418,7 +420,8 @@ def test_nonstop_speech_is_cut_at_word_boundaries(base_url, rt_url, token, pcm24
     assert max(durations) >= limits["soft_cut_sec"] * 0.5 - 0.5, durations
     # Текст на месте и без потерь на стыках: знакомые слова из разных мест записи
     text = " ".join(e["transcript"] for e in done).lower()
-    for word in ("проверяем", "восемь", "десять"):
-        assert word in text, (word, text[:300])
+    # (числительные e2e-модель может записать цифрами)
+    for variants in (("проверяем",), ("восемь", "8"), ("десять", "10")):
+        assert any(v in text for v in variants), (variants, text[:300])
     assert not [e for e in events if e["type"] == "error"
                 and e["error"]["code"] != "input_audio_buffer_commit_empty"]

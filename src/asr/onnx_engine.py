@@ -63,7 +63,8 @@ def _providers(rt) -> list:
     GPU-образ не работал молча на CPU.
 
     CUDA_MEM_LIMIT_MB — бюджет GPU-памяти на ВСЕ модели распознавания
-    инстанса; он делится поровну между моделями из GIGAAM_MODELS, потому что
+    инстанса; он делится поровну между наборами весов из GIGAAM_MODELS (у v4
+    две «головы» одного семейства делят один набор), потому что
     ORT ограничивает арену каждой сессии отдельно (без деления две модели с
     капом 3 ГБ заняли бы 6 и уронили карту на 4 ГБ: cuBLAS FAIL на длинном
     файле). На машинах с единой памятью (DGX Spark) переполнение GPU-памяти
@@ -93,9 +94,9 @@ def _providers(rt) -> list:
     }
     limit_mb = int(os.getenv("CUDA_MEM_LIMIT_MB", "0"))
     if limit_mb > 0:
-        from src.config import GIGAAM_MODELS
+        from src.config import weight_sets
 
-        per_model = limit_mb // max(1, len(GIGAAM_MODELS))
+        per_model = limit_mb // max(1, weight_sets())
         cuda_opts["gpu_mem_limit"] = per_model << 20
     return [("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"]
 
@@ -202,7 +203,11 @@ def _group_words(
             commit()
             continue
         chars.append(piece)
-        frames.append(frame)
+        # Знак препинания модель может выдать намного позже самого слова
+        # (точка в конце фразы приходит после паузы) — конец слова он не
+        # сдвигает. Кадр знака учитывается, только если букв в слове ещё нет.
+        if not frames or any(ch.isalnum() for ch in piece):
+            frames.append(frame)
 
     commit()
     return words
@@ -211,13 +216,16 @@ def _group_words(
 class GigaAMOnnxASR(ASRModel):
     """ASR-движок на ONNX Runtime (интерфейс ASRModel, как у torch-движка)."""
 
+    # Имена моделей, которые умеет этот класс (наследник v4 задаёт свои)
+    SUPPORTED = SUPPORTED_ONNX_MODELS
+
     def __init__(self, model_name: Optional[str] = None) -> None:
         super().__init__()
         self.model = None  # rt.InferenceSession; None = не загружена
         self.model_name = model_name or DEFAULT_MODEL
-        if self.model_name not in SUPPORTED_ONNX_MODELS:
+        if self.model_name not in self.SUPPORTED:
             raise ValueError(
-                f"ONNX backend supports {sorted(SUPPORTED_ONNX_MODELS)}; "
+                f"{type(self).__name__} supports {sorted(self.SUPPORTED)}; "
                 f"got '{self.model_name}'."
             )
         self.tokenizer: Optional[_Tokenizer] = None

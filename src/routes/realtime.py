@@ -40,8 +40,18 @@ src/services/stabilizer.py); нестабильный хвост в этот п�
       хвост фразы и признак того, что зафиксированное было переписано;
   ?emotions=true  — событие `phrase.emotion` {item_id, dominant, emotions};
   ?partials=true|false — включить/выключить черновики (по умолчанию включены,
-      когда модель на GPU: STREAM_PARTIALS=auto). Без них на фразу приходит
-      одна дельта с целой фразой.
+      когда модель на GPU или умеет потоковый режим — GigaAM-v4:
+      STREAM_PARTIALS=auto). Без них на фразу приходит одна дельта с целой
+      фразой;
+  ?context_ms=160|320|640 — шаг потокового энкодера v4 (по умолчанию 640 на
+      CPU, 320 на GPU: STREAM_CONTEXT_MS). Меньше шаг — раньше слова, но
+      черновик менее точен и дороже.
+
+Черновики у GigaAM-v4 потоковые: модель хранит состояние и считает только
+новый звук, гипотеза лишь дописывается (перезаписей в черновиках нет). Финал
+фразы всё равно считается отдельным проходом с полным контекстом и остаётся
+авторитетным: если он разошёлся с отправленными дельтами, клиент заменяет их
+текстом из `completed`.
 
 Чего нет: ответы модели (response.*), аудио-выход, эфемерные ключи, G.711.
 Старые beta-имена (`transcription_session.update`) принимаются.
@@ -149,6 +159,7 @@ async def realtime(
     emotions: bool = Query(False),
     tentative: bool = Query(False),
     partials: Optional[bool] = Query(None),
+    context_ms: Optional[int] = Query(None),
 ) -> None:
     """OpenAI Realtime API, режим транскрипции. Описание — в докстринге модуля."""
     offered = websocket.scope.get("subprotocols") or []
@@ -398,6 +409,7 @@ async def realtime(
                 emotions=bool(emotions) and emotions_available(),
                 emit=emit,
                 segmenter=PhraseSegmenter(**segmenter_params()),
+                context_ms=context_ms,
             )
             live.start()
         return live
@@ -599,6 +611,13 @@ accumulated text with the transcript.
   words were rewritten. Use it to render the part that may still change.
 - `?emotions=true` — `phrase.emotion` after each phrase.
 - `?partials=false` — no drafts: one delta per phrase with the whole text.
+- `?context_ms=160|320|640` — step of the streaming encoder (GigaAM-v4 models
+  only). Smaller steps show words sooner; drafts get less accurate and cost more.
+
+With a GigaAM-v4 model drafts are streamed by the model itself: it keeps state
+and processes only the new audio, so a draft never rewrites what it has already
+sent. The final text of a phrase still comes from a separate full-context pass
+and is authoritative.
 """,
 )
 async def realtime_protocol() -> RealtimeProtocol:
@@ -622,7 +641,8 @@ async def realtime_protocol() -> RealtimeProtocol:
         query_params={
             "intent": "transcription (optional, accepted for compatibility)",
             "model": "model from GIGAAM_MODELS; any other name selects the default model",
-            "partials": "true/false — drafts while a phrase is open; default: on when the model runs on CUDA",
+            "partials": "true/false — drafts while a phrase is open; default: on when the model runs on CUDA or is a GigaAM-v4 model (native streaming)",
+            "context_ms": "160/320/640 — streaming encoder step for GigaAM-v4 drafts; default 640 on CPU, 320 on CUDA",
             "tentative": "true — enable the x.transcription.tentative extension event",
             "emotions": "true — enable the phrase.emotion extension event",
             "token": "AUTH_TOKEN, when neither the header nor the subprotocol can be used",
@@ -660,7 +680,7 @@ async def realtime_protocol() -> RealtimeProtocol:
             "partial_guard_ms": STREAM_PARTIAL_GUARD_MS,
         },
         notes=[
-            "Final text is per phrase: the model is offline and needs a complete segment.",
+            "Final text is per phrase: it comes from a full-context pass over the complete segment. GigaAM-v4 models additionally stream drafts while the phrase is open; v3 models are offline and re-recognise the open phrase for drafts.",
             "Speech without pauses can go on indefinitely: a phrase longer than soft_cut_sec is closed at the boundary of the last stabilised word (its text comes from the pass that saw context on both sides), and the rest continues as the next item. max_phrase_sec is only a hard safety cut, used when drafts are off or nothing could be stabilised.",
             "A session with no client events for idle_timeout_sec gets an error (code session_idle_timeout) and is closed.",
             "A phrase that turns out to be noise is closed with an empty transcript.",

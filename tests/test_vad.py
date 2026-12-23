@@ -59,9 +59,23 @@ def test_vad_and_fixed_words_agree(base_url, auth_headers, sample_path):
     # количество слов сопоставимо (VAD может чуть отличаться на стыках)
     assert abs(len(vad_words) - len(fixed_words)) <= max(5, len(fixed_words) // 10)
 
-    # первые общие слова имеют практически одинаковые тайминги
-    common = min(10, len(vad_words), len(fixed_words))
-    for wv, wf in zip(vad_words[:common], fixed_words[:common]):
+    # Одни и те же слова имеют практически одинаковые тайминги. Слова
+    # сопоставляются по тексту, а не по номеру: на невнятном фрагменте модель
+    # может услышать слово при одной нарезке и пропустить при другой (RNN-T
+    # v4 так делает), и сравнение по номеру сдвинулось бы на это слово.
+    from difflib import SequenceMatcher
+
+    def norm(w):
+        return "".join(ch for ch in w["word"].lower() if ch.isalnum())
+
+    a, b = [norm(w) for w in vad_words], [norm(w) for w in fixed_words]
+    pairs = [
+        (vad_words[blk.a + k], fixed_words[blk.b + k])
+        for blk in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
+        for k in range(blk.size)
+    ]
+    assert len(pairs) >= 0.8 * len(fixed_words), f"too few common words: {len(pairs)}"
+    for wv, wf in pairs:
         assert abs(wv["start"] - wf["start"]) < 1.0, (wv, wf)
 
 

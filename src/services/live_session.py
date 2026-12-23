@@ -38,6 +38,8 @@ from src.config import (
     SAMPLE_RATE,
     STREAM_MAX_QUEUED_PHRASES,
     STREAM_MAX_SESSIONS,
+    STREAM_NATIVE,
+    STREAM_CONTEXT_MS,
     STREAM_PARTIALS,
     STREAM_PARTIAL_GUARD_MS,
     STREAM_PARTIAL_INTERVAL_MS,
@@ -78,12 +80,40 @@ def active_sessions() -> int:
     return _sessions
 
 
+def native_streaming(model) -> bool:
+    """Умеет ли модель потоковый режим (GigaAM-v4) и не выключен ли он."""
+    return STREAM_NATIVE not in ("false", "0", "no") and hasattr(model, "open_stream")
+
+
+def stream_context_ms(model, requested: Optional[int] = None) -> int:
+    """
+    Шаг потокового энкодера: параметр клиента > STREAM_CONTEXT_MS > auto
+    (320 мс на GPU, 640 мс на CPU). Неподдерживаемое значение заменяется
+    ближайшим из тех, что модель умеет.
+    """
+    try:
+        info = model.get_info()
+    except Exception:
+        info = {}
+    allowed = info.get("streaming_contexts_ms") or [160, 320, 640]
+    want = requested
+    if want is None and STREAM_CONTEXT_MS.isdigit():
+        want = int(STREAM_CONTEXT_MS)
+    if want is None:
+        want = 320 if info.get("device") == "cuda" else 640
+    return min(allowed, key=lambda c: abs(c - want))
+
+
 def partial_model(selected):
     """
-    Модель для черновиков. Всегда CTC, если она есть на инстансе: черновик
-    считается каждые полсекунды, а RNNT-декодер (покадровый цикл на CPU) в
-    разы дороже при том же энкодере. Финал фразы считает выбранная модель.
+    Модель для черновиков. Если выбранная модель умеет потоковый режим (v4),
+    черновики считает она же — второй модели не нужно. Иначе — CTC, если она
+    есть на инстансе: черновик пересчитывается каждые полсекунды, а
+    RNNT-декодер (покадровый цикл на CPU) в разы дороже при том же энкодере.
+    Финал фразы считает выбранная модель.
     """
+    if native_streaming(selected):
+        return selected
     models = list_models()
     for name in ("v3_e2e_ctc", "v3_ctc"):
         if name in models:
@@ -92,13 +122,19 @@ def partial_model(selected):
 
 
 def partials_enabled(requested: Optional[bool], model) -> bool:
-    """Явный параметр клиента > STREAM_PARTIALS > auto (только на CUDA)."""
+    """
+    Явный параметр клиента > STREAM_PARTIALS > auto. В режиме auto черновики
+    включены на CUDA и у моделей с потоковым режимом (v4): там черновик не
+    перераспознаёт фразу, и CPU с ним справляется.
+    """
     if requested is not None:
         return requested
     if STREAM_PARTIALS in ("true", "1", "yes"):
         return True
     if STREAM_PARTIALS in ("false", "0", "no"):
         return False
+    if native_streaming(model):
+        return True
     try:
         return model.get_info().get("device") == "cuda"
     except Exception:
@@ -116,9 +152,15 @@ class LiveSession:
         emotions: bool,
         emit: Emit,
         segmenter: Optional[PhraseSegmenter] = None,
+        context_ms: Optional[int] = None,
     ) -> None:
         self.model = model
         self.draft_model = draft_model
+        # Потоковые черновики (v4): шаг энкодера; None — модель так не умеет,
+        # черновики считаются перераспознаванием фразы.
+        self.native_context_ms: Optional[int] = (
+            stream_context_ms(draft_model, context_ms) if native_streaming(draft_model) else None
+        )
         self.language = language
         self.partials_on = partials
         self.emotions_on = emotions
@@ -147,7 +189,12 @@ class LiveSession:
     def start(self) -> None:
         self._worker = asyncio.create_task(self._final_worker())
         if self.partials_on:
-            self._partial_task = asyncio.create_task(self._partial_worker())
+            worker = (
+                self._native_partial_worker
+                if self.native_context_ms is not None
+                else self._partial_worker
+            )
+            self._partial_task = asyncio.create_task(worker())
 
     async def feed(self, pcm: np.ndarray) -> None:
         """Очередной кусок аудио (float32, 16 кГц моно)."""
@@ -239,8 +286,12 @@ class LiveSession:
                     self.model.transcribe, phrase.audio, "transcribe", self.language, False, "text"
                 )
                 text = _tidy((result if isinstance(result, str) else result.text).strip())
-                if phrase.phrase_id == self._continuation_phrase:
+                if phrase.continues_previous or phrase.phrase_id == self._continuation_phrase:
                     text = _decapitalize(text)
+                if phrase.mid_sentence:
+                    # Фраза срезана посреди предложения: точку в конце модель
+                    # поставила только потому, что на этом кончилось аудио.
+                    text = _strip_final_period(text)
                 meter.record("live:final", time.perf_counter() - t0, phrase.duration_sec)
             except Exception as e:
                 logger.exception("[live] phrase transcription failed")
@@ -471,6 +522,152 @@ class LiveSession:
                 return  # транспорт закрыт
 
 
+    # ------------------------------------------------- потоковые черновики (v4)
+
+    async def _native_partial_worker(self) -> None:
+        """
+        Черновики текущей фразы в потоковом режиме (GigaAM-v4). Новый звук
+        открытой фразы дописывается в поток модели; та хранит состояние и
+        считает только добавленное. Гипотеза лишь дописывается, поэтому
+        стабилизатор не нужен: все слова, кроме последнего (оно может ещё
+        дорастать — буквами или знаком препинания), считаются зафиксированными.
+
+        Финал фразы — как и раньше, отдельный проход с полным контекстом в
+        `_final_worker`: он точнее потоковой гипотезы и её заменяет.
+        """
+        ctx = self.native_context_ms
+        interval = max(0.1, min(STREAM_PARTIAL_INTERVAL_MS, ctx) / 2000)
+        min_samples = int(STREAM_PARTIAL_MIN_SEC * SAMPLE_RATE)
+        seg = self.segmenter
+        stream = None          # поток модели для открытой фразы
+        stream_phrase = -1
+        fed = 0                # сколько отсчётов фразы уже отдано в поток
+        last_text = None
+        while True:
+            await asyncio.sleep(interval)
+            if self._final_busy or not self._queue.empty():
+                continue
+            snap = seg.snapshot()
+            if snap is None:
+                continue
+            audio, start = snap
+            phrase_id = seg.phrase_id
+            if stream is None or stream_phrase != phrase_id:
+                try:
+                    stream = await asyncio.to_thread(self.draft_model.open_stream, ctx)
+                except Exception:
+                    logger.exception("[live] cannot open a model stream")
+                    return
+                stream_phrase, fed, last_text = phrase_id, 0, None
+            if len(audio) < min_samples or len(audio) <= fed:
+                continue
+            chunk = audio[fed:]
+            fed = len(audio)
+            t0 = time.perf_counter()
+            try:
+                await asyncio.to_thread(stream.feed, chunk)
+            except Exception:
+                logger.exception("[live] streaming draft failed")
+                stream = None
+                continue
+            took = time.perf_counter() - t0
+            meter.record("live:partial", took, len(chunk) / SAMPLE_RATE)
+            if seg.phrase_id != phrase_id or self._final_busy:
+                continue  # фраза уже закрылась — её покажет финал
+
+            words = stream.words()
+            if not words:
+                continue
+            if phrase_id == self._continuation_phrase:
+                words[0].word = _decapitalize(words[0].word)
+            duration = len(audio) / SAMPLE_RATE
+            committed = [w.word for w in words[:-1]]
+            tentative = [words[-1].word]
+            if self._stab_phrase != phrase_id:
+                self._stab = Stabilizer(guard_sec=STREAM_PARTIAL_GUARD_MS / 1000)
+                self._stab_phrase = phrase_id
+            new_words = committed[len(self._stab.committed):]
+            # Зафиксированное держим там же, где его ждут закрытие фразы и
+            # финал (committed_before / revised_from).
+            self._stab.committed = committed
+
+            # Фраза переросла порог — закрыть её начало по границе слова и
+            # отдать на финальный проход; остаток продолжается новой фразой.
+            n_keep = len(committed)
+            if (
+                STREAM_SOFT_CUT_SEC > 0
+                and duration >= STREAM_SOFT_CUT_SEC
+                and n_keep > 0
+                and words[n_keep - 1].end >= duration * 0.5
+            ):
+                gap = words[n_keep].start - words[n_keep - 1].end
+                if gap >= _SOFT_CUT_MIN_GAP or duration >= STREAM_SOFT_CUT_SEC + 3:
+                    try:
+                        if await self._native_soft_cut(words, n_keep, start, audio):
+                            stream = None
+                            continue
+                    except Exception:
+                        logger.exception("[live] soft cut failed")
+
+            text = " ".join(committed + tentative)
+            if text == last_text:
+                continue
+            last_text = text
+            try:
+                await self._emit(
+                    {
+                        "kind": "partial",
+                        "phrase_id": phrase_id,
+                        "text": text,
+                        "committed": " ".join(committed),
+                        "tentative": " ".join(tentative),
+                        "new_words": new_words,
+                        "rewrite": False,
+                        "changed_from": None,
+                        "phrase": self.seq + 1,
+                        "start": round(start, 2),
+                        "duration": round(duration, 2),
+                        "inference_sec": round(took, 3),
+                    }
+                )
+            except Exception:
+                return  # транспорт закрыт
+
+    async def _native_soft_cut(self, words, n_keep: int, snapshot_start: float, audio: np.ndarray) -> bool:
+        """
+        Мягкий срез в потоковом режиме: начало фразы (до границы последнего
+        зафиксированного слова) закрывается и уходит в очередь финалов —
+        текст даст проход с полным контекстом, а не потоковая гипотеза.
+        """
+        seg = self.segmenter
+        last, nxt = words[n_keep - 1], words[n_keep]
+        gap = nxt.start - last.end
+        cut_sec = _quietest_point(audio, last.end, last.end + max(0.06, gap / 2))
+        phrase = seg.split_at(int(cut_sec * SAMPLE_RATE))
+        if phrase is None:
+            return False
+        # Продолжение предложения — если следующее слово в потоковой гипотезе
+        # начиналось со строчной: тогда у закрытой части не будет точки в
+        # конце, а у новой фразы — заглавной в начале.
+        continues = nxt.word[:1].islower()
+        phrase.mid_sentence = continues
+        # Финал этой фразы посчитается позже, когда отметка о продолжении уже
+        # будет переставлена на следующую фразу, — запоминаем её в самой фразе.
+        phrase.continues_previous = phrase.phrase_id == self._continuation_phrase
+        self._continuation_phrase = seg.phrase_id if continues else -1
+        await self._enqueue(phrase)
+        self._speech_phrase = seg.phrase_id
+        if self._speaking:
+            await self._emit(
+                {
+                    "kind": "speech_started",
+                    "at_sec": round(snapshot_start + cut_sec, 3),
+                    "phrase_id": seg.phrase_id,
+                }
+            )
+        return True
+
+
 _SOFT_CUT_MIN_GAP = 0.12  # сек тишины после слова, при которой срез предпочтителен
 _DOUBLE_PUNCT = re.compile(r"([?!…])\.(?=\s|$)")
 
@@ -478,6 +675,13 @@ _DOUBLE_PUNCT = re.compile(r"([?!…])\.(?=\s|$)")
 def _tidy(text: str) -> str:
     """Убрать артефакт модели — точку сразу после ?, ! или многоточия («индикатор?.»)."""
     return _DOUBLE_PUNCT.sub(r"\1", text)
+
+
+def _strip_final_period(text: str) -> str:
+    """Убирает одиночную точку в конце (многоточие и «?!» не трогает)."""
+    if text.endswith(".") and not text.endswith(".."):
+        return text[:-1].rstrip()
+    return text
 
 
 def _quietest_point(audio: np.ndarray, left_sec: float, right_sec: float) -> float:

@@ -291,7 +291,9 @@
     <div class="pane" id="pane-live">
       <div class="slot" id="slot-live"></div>
       <div class="row">
-        <label class="toggle" title="Параметр partials: пока фраза не закрыта паузой, сервер раз в ~0.5 с перераспознаёт накопленное и фиксирует слова, совпавшие в двух проходах подряд; они приходят стандартными дельтами. Выключено — на фразу одна дельта с целой фразой. По умолчанию включено на GPU."><input type="checkbox" id="partialsOn"> Слова по ходу речи</label>
+        <label class="toggle" title="Параметр partials: пока фраза не закрыта паузой, сервер раз в ~0.5 с перераспознаёт накопленное и фиксирует слова, совпавшие в двух проходах подряд; они приходят стандартными дельтами. Выключено — на фразу одна дельта с целой фразой. По умолчанию включено на GPU и у моделей GigaAM-v4: они распознают потоково (считают только новый звук), поэтому справляются и на CPU."><input type="checkbox" id="partialsOn"> Слова по ходу речи</label>
+        <label class="toggle" title="Параметр context_ms — шаг потокового энкодера GigaAM-v4. Меньше шаг — раньше появляются слова, но черновик менее точен и нагрузка выше. «авто» — 640 мс на CPU, 320 мс на GPU. На модели v3 не влияет.">Шаг потока
+          <select id="ctxMs"><option value="">авто</option><option>160</option><option>320</option><option>640</option></select></label>
         <label class="toggle" title="Расширение ?tentative=true: событие x.transcription.tentative с нестабильным хвостом фразы (серым) и признаком перезаписи уже зафиксированных слов. В стандарте OpenAI такого события нет — стандартный клиент его не запрашивает и не видит."><input type="checkbox" id="tentativeOn"> Нестабильный хвост (расширение)</label>
         <label class="toggle" id="liveEmoWrap" title="Расширение ?emotions=true: после текста каждой фразы сервер присылает её эмоцию отдельным событием phrase.emotion (модель GigaAMEmo)."><input type="checkbox" id="liveEmoOn"> Эмоции по фразам (расширение)</label>
       </div>
@@ -351,7 +353,7 @@
 /* =============================== state =============================== */
 // Маркер сборки UI: виден в подзаголовке — по нему сразу ясно,
 // не показывает ли браузер закэшированную старую страницу.
-const UI_BUILD = 'rt-12';
+const UI_BUILD = 'rt-13';
 const $ = id => document.getElementById(id);
 let TOKEN = localStorage.getItem('stt_token') || '';
 let HEALTH = null;
@@ -434,8 +436,13 @@ function renderHealth() {
     document.querySelector('.tab[data-tab="emo"]').hidden = !h.emotions_enabled;
     $('liveEmoWrap').hidden = !h.emotions_enabled;
     $('loadBox').hidden = h.stats_enabled === false;
-    // Черновики по умолчанию — как на сервере: только когда модель на GPU
-    if (!partialsInit) { $('partialsOn').checked = $('tentativeOn').checked = h.device === 'cuda'; partialsInit = true; }
+    // Черновики по умолчанию — как на сервере: когда модель на GPU или
+    // умеет потоковый режим (GigaAM-v4)
+    if (!partialsInit) {
+      $('partialsOn').checked = $('tentativeOn').checked =
+        h.device === 'cuda' || String(h.default_model || '').startsWith('v4_');
+      partialsInit = true;
+    }
     $('docsLinks').hidden = !h.docs_enabled;
     if (!vadInit) { $('vadOn').checked = !!h.vad_chunking; vadInit = true; }
   }
@@ -752,6 +759,7 @@ async function startLive() {
   const mdl = $('model').value;
   if (mdl) params.set('model', mdl);
   params.set('partials', $('partialsOn').checked ? 'true' : 'false');
+  if ($('ctxMs').value) params.set('context_ms', $('ctxMs').value);
   const useTentative = $('tentativeOn').checked && $('partialsOn').checked;
   if (useTentative) params.set('tentative', 'true');
   if ($('liveEmoOn').checked && !$('liveEmoWrap').hidden) params.set('emotions', 'true');

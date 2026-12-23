@@ -31,6 +31,14 @@ def create_asr_model(model_name: str | None = None) -> "ASRModel":
         f"Creating GigaAM ASR model ({model_name or 'default'}, backend={INFERENCE_BACKEND})"
     )
 
+    from src.config import DEFAULT_MODEL
+
+    if (model_name or DEFAULT_MODEL).startswith("v4_"):
+        # GigaAM-v4 существует только в ONNX-варианте (своё ядро, см. v4_core)
+        from src.asr.v4_engine import GigaAMV4OnnxASR
+
+        return GigaAMV4OnnxASR(model_name=model_name)
+
     if INFERENCE_BACKEND == "onnx":
         from src.asr.onnx_engine import GigaAMOnnxASR
 

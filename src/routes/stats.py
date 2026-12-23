@@ -26,7 +26,7 @@ import psutil
 from fastapi import APIRouter, HTTPException
 
 from src.asr.registry import list_models
-from src.config import ENABLE_STATS, GIGAAM_MODELS
+from src.config import ENABLE_STATS, weight_sets
 from src.services.live_session import active_sessions as active_stream_sessions
 from src.services.limits import pending_count
 from src.services.meter import meter
@@ -112,7 +112,7 @@ def _gpu():
 
 def _models() -> list:
     limit_mb = int(os.getenv("CUDA_MEM_LIMIT_MB", "0"))
-    per_model = limit_mb // max(1, len(GIGAAM_MODELS)) if limit_mb > 0 else None
+    per_model = limit_mb // max(1, weight_sets()) if limit_mb > 0 else None
     out = []
     for name, m in list_models().items():
         info = m.get_info()
