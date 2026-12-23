@@ -84,6 +84,9 @@ LABEL org.opencontainers.image.title="up-and-run-stt-cuda" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}"
 
+# GIGAAM_MODELS остаётся на v3: в CPU-образе модель по умолчанию уже
+# v4_e2e_rnnt, но на GPU GigaAM-v4 ещё не проверялась (CUDA-провайдер, память
+# на 4 ГБ). Включается вручную: -e GIGAAM_MODELS=v4_e2e_rnnt.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     INFERENCE_BACKEND=onnx \

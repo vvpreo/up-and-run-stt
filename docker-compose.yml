@@ -40,7 +40,9 @@ services:
       # пара имён стоит как одна модель:
       #   v4_e2e_ctc / v4_ctc    — с пунктуацией / сырой текст, CTC
       #   v4_e2e_rnnt / v4_rnnt  — с пунктуацией / сырой текст, RNN-T (точнее)
-      GIGAAM_MODELS: v3_e2e_ctc,v3_e2e_rnnt
+      # По умолчанию — пара v4 RNN-T (одни веса, ~1.7 ГБ): текст с пунктуацией
+      # и сырой. CUDA-сервисы ниже пока на v3 — v4 на GPU не проверена.
+      GIGAAM_MODELS: v4_e2e_rnnt,v4_rnnt
       # Inference device. No GPU on this host — CPU only.
       DEVICE: cpu
       # Default language when the client does not send one. GigaAM v3 is Russian.

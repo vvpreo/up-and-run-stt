@@ -33,7 +33,9 @@ INFERENCE_BACKEND = os.getenv("INFERENCE_BACKEND", "torch").lower()
 # загруженная модель даёт сразу оба текста — с пунктуацией (e2e) и сырой:
 # `v4_e2e_ctc` и `v4_ctc` делят одни веса, второе имя памяти не стоит.
 # GIGAAM_MODEL (единственное число) поддерживается как алиас для docker run.
-_models_raw = os.getenv("GIGAAM_MODELS") or os.getenv("GIGAAM_MODEL") or "v3_e2e_ctc"
+# Без переменной — v4_e2e_rnnt, как в CPU-образе. CUDA-образ и torch-образ
+# задают v3_e2e_ctc явно: v4 на GPU не проверена, а в torch-варианте её нет.
+_models_raw = os.getenv("GIGAAM_MODELS") or os.getenv("GIGAAM_MODEL") or "v4_e2e_rnnt"
 GIGAAM_MODELS = [m.strip() for m in _models_raw.split(",") if m.strip()]
 
 # Модель по умолчанию — первая в списке.

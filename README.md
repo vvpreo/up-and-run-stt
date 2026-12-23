@@ -1,16 +1,18 @@
 # up-and-run-stt — local STT service (GigaAM, CPU) with an OpenAI-compatible API
 
-A local speech-to-text service built on the **GigaAM** model (SberDevices, MIT)
-for the **Russian language**, packaged as a single self-contained Docker service
-with an **OpenAI-compatible HTTP API**.
+A local speech-to-text service built on the **GigaAM** models (SberDevices, MIT)
+for **Russian** — and, with the default GigaAM-v4 model, **English** — packaged as
+a single self-contained Docker service with an **OpenAI-compatible HTTP API**.
 
 The codebase started as a fork of [`haiodo/oaitt`](https://github.com/haiodo/oaitt)
 (MIT). Only the **GigaAM Native** engine for CPU was kept; the MLX / WhisperX /
 Transformers variants were removed as unnecessary.
 
-> **Russian quality is the priority.** WER/CER measurements and conclusions about
-> fitness for use live in [`docs/RU_QUALITY.md`](docs/RU_QUALITY.md). English is
-> out of scope (GigaAM v3 is knowingly weaker on it).
+> **Russian quality is the priority.** The default model is GigaAM-v4
+> (`v4_e2e_rnnt`); its measurements against v3, including English, are in
+> [`docs/V4_EVALUATION.md`](docs/V4_EVALUATION.md). The older v3 measurements live
+> in [`docs/RU_QUALITY.md`](docs/RU_QUALITY.md). The GPU images still default to
+> `v3_e2e_ctc`: v4 has not been verified on a GPU yet.
 
 ---
 
@@ -25,7 +27,7 @@ docker run -d --name up-and-run-stt \
   -p 9007:9007 \
   -v gigaam-models:/app/data \
   -e AUTH_TOKEN=change-me \
-  -e GIGAAM_MODELS=v3_e2e_ctc \
+  -e GIGAAM_MODELS=v4_e2e_rnnt \
   -e DEFAULT_LANGUAGE=ru \
   -e MODEL_IDLE_TIMEOUT=0 \
   -e VAD_CHUNKING=true \
@@ -42,7 +44,7 @@ What the flags do, since only the first three are strictly required:
 |---|---|
 | `-v gigaam-models:/app/data` | **Do not skip this.** Model weights are not baked into the image — they are downloaded on first start. Without a volume they land inside the container and are re-downloaded from scratch every time it is recreated. |
 | `-e AUTH_TOKEN=change-me` | Enables Bearer authorization on the transcription endpoints. Leave it unset and **the API is open to anyone who can reach the port**. |
-| `-e GIGAAM_MODELS=v3_e2e_ctc` | Which models the instance serves, comma-separated; the first is the default. Each costs ~1.4 GB of RAM. `v3_e2e_rnnt` is more accurate and slower — see [Performance](#performance-on-this-cpu). |
+| `-e GIGAAM_MODELS=v4_e2e_rnnt` | Which models the instance serves, comma-separated; the first is the default. A model costs ~1.4–1.7 GB of RAM. `v4_e2e_rnnt` is GigaAM-v4 (Russian + English); the v3 names are still available — see [Model variants](#model-variants). |
 | `-e MODEL_IDLE_TIMEOUT=0` | Never unload the model, so the first request after a pause is not slow. |
 | `-e VAD_CHUNKING=true` | Split long audio at speech pauses instead of on a fixed grid, and skip silence. |
 | `-e MAX_UPLOAD_MB` / `MAX_PENDING_REQUESTS` | Upload cap (`413` above it) and concurrency cap (`429` above it). |
@@ -56,8 +58,9 @@ docker run -d -p 9007:9007 -v gigaam-models:/app/data \
   -e AUTH_TOKEN=change-me vvpreo/up-and-run-stt:latest
 ```
 
-**First start downloads the model weights** (~845 MB for one fp32 model) from
-[vvpreo/gigaam-v3-onnx](https://huggingface.co/vvpreo/gigaam-v3-onnx), so it takes
+**First start downloads the model weights** (~915 MB for the default model) from
+[vvpreo/gigaam-v4-onnx](https://huggingface.co/vvpreo/gigaam-v4-onnx) (v3 models
+come from [vvpreo/gigaam-v3-onnx](https://huggingface.co/vvpreo/gigaam-v3-onnx)), so it takes
 a few minutes; every later start is instant because the volume persists. Follow it
 with `docker logs -f up-and-run-stt`.
 
@@ -200,7 +203,7 @@ network and from other containers. It comes back up after a reboot
 | `POST` | `/stt/emotion` | Speech emotion (GigaAMEmo): angry / sad / neutral / positive. Not part of the OpenAI contract, which has no notion of emotion — hence `/stt/`. |
 | `WS` | `/v1/realtime` | **Live dictation — OpenAI Realtime API, transcription mode** (GA dialect). Push audio while speaking, get stabilised words and a final transcript per phrase. Point an OpenAI client (official SDK, LiveKit, Pipecat) at this server's `base_url`. `GET` the same path for the spec. |
 | `GET` | `/v1/models`, `/v1/models/{id}` | Models available on this instance (OpenAI format, for GUI clients). |
-| `POST` | `/v1/audio/translations` | Not supported (the model is Russian-only) — returns a proper 400. |
+| `POST` | `/v1/audio/translations` | Not supported (the models transcribe, they do not translate) — returns a proper 400. |
 | `GET`  | `/health` | Status, models, queue, feature flags, memory. |
 | `GET`  | `/stats` | Live load: process CPU and RAM, GPU utilisation and memory, models with their device, and where inference time goes (per model, VAD, live drafts / finals / emotions) over the last 5 s. Polled by the «Загрузка сервиса» panel in the WebUI, and only while that panel is expanded: nothing is collected in the background (~3 ms per request, ~1 % of a core at 1 Hz). `ENABLE_STATS=false` removes it. |
 | `GET`  | `/` | WebUI console: log in with `AUTH_TOKEN`, mic/file input, both API contracts, all formats, word timestamps, emotions ([src/static/index.html](src/static/index.html)). |
@@ -289,7 +292,7 @@ async with client.realtime.connect(extra_query={"intent": "transcription"}) as c
         "type": "transcription",
         "audio": {"input": {
             "format": {"type": "audio/pcm", "rate": 24000},
-            "transcription": {"model": "v3_e2e_ctc", "language": "ru"},
+            "transcription": {"model": "v4_e2e_rnnt", "language": "ru"},
             "turn_detection": {"type": "server_vad", "silence_duration_ms": 600},
         }},
     })
@@ -414,8 +417,9 @@ reset the selection.
 
 There is deliberately **no language selector**. `language` is an *optional*
 parameter in the OpenAI contract, and the endpoints keep accepting it — that is
-what compatibility requires — but it cannot change recognition here: the model is
-Russian-only, and `ru` versus `en` returns byte-identical text (verified). It only
+what compatibility requires — but it cannot change recognition here: the models
+take no language hint (v3 is Russian-only, v4 recognises Russian and English by
+itself), and `ru` versus `en` returns byte-identical text (verified). It only
 labels the `language` field in the response. Offering a control that cannot change
 the result would have been a false affordance, so the console leaves it to
 `DEFAULT_LANGUAGE` and clients that care set it themselves.
@@ -500,16 +504,17 @@ With `MODEL_WORKERS > 1` the pool serves the default model only.
 
 | Value | Punctuation | Notes |
 |---|---|---|
-| `v3_e2e_ctc` | yes | **Default.** End-to-end, text normalization, fastest. |
-| `v3_e2e_rnnt` | yes | End-to-end, claimed best quality, slower. |
-| `v3_ctc` | no | No punctuation, fast — a fallback for interactive dictation. |
-| `v3_rnnt` | no | No punctuation, RNNT. |
-| `v4_e2e_rnnt` | yes | **GigaAM-v4**, Russian + English. Most accurate variant in the service. |
+| `v4_e2e_rnnt` | yes | **Default (CPU image).** GigaAM-v4, Russian + English. Most accurate variant in the service. |
 | `v4_e2e_ctc` | yes | GigaAM-v4, CTC head. Same speed class; can garble digits on fast, unclear speech. |
 | `v4_rnnt`, `v4_ctc` | no | GigaAM-v4, raw lowercase text. |
+| `v3_e2e_ctc` | yes | **Default in the GPU images.** End-to-end, text normalization, fastest of v3. |
+| `v3_e2e_rnnt` | yes | End-to-end, best quality of v3, slower. |
+| `v3_ctc` | no | No punctuation, fast — a fallback for interactive dictation. |
+| `v3_rnnt` | no | No punctuation, RNNT. |
 
-**GigaAM-v4** (released by SberDevices in November 2026) is opt-in: add its names
-to `GIGAAM_MODELS`. What is different about it:
+**GigaAM-v4** (released by SberDevices in November 2026) is the default of the CPU
+image. The GPU images keep `v3_e2e_ctc` until v4 is verified on a GPU; to get the
+previous behaviour on CPU, set `GIGAAM_MODELS=v3_e2e_ctc`. What is different about v4:
 
 - **Two heads, one set of weights.** A v4 model produces both texts at once, so
   `v4_e2e_rnnt` and `v4_rnnt` (or the CTC pair) are the same loaded model:
@@ -573,12 +578,13 @@ error analysis and caveats are in [`docs/RU_QUALITY.md`](docs/RU_QUALITY.md).
 | Model | WER | CER | RTF | Speed | RAM (loaded) |
 |---|---|---|---|---|---|
 | `v3_e2e_rnnt` | **4.9 %** | 1.3 % | 0.111 | 9.0× | 1.44 GiB |
-| `v3_e2e_ctc` *(default)* | 6.2 % | 1.3 % | 0.088 | 11.3× | 1.41 GiB |
+| `v3_e2e_ctc` | 6.2 % | 1.3 % | 0.088 | 11.3× | 1.41 GiB |
 | `v3_ctc` | 8.3 % | 2.2 % | 0.091 | 10.9× | 1.42 GiB |
 
-**Recommendation:** for the best Russian quality use `v3_e2e_rnnt` (there is plenty
-of speed headroom on CPU: a 5–15 s clip is processed in ~0.5–1.7 s). The default
-`v3_e2e_ctc` is slightly faster and nearly as accurate.
+**Recommendation:** this table covers the v3 models only. The default
+`v4_e2e_rnnt` is more accurate than any of them at the same speed — see
+[`docs/V4_EVALUATION.md`](docs/V4_EVALUATION.md). Among v3, `v3_e2e_rnnt` gives
+the best Russian quality and `v3_e2e_ctc` is slightly faster.
 <!-- PERF_TABLE_END -->
 
 **RTF** (realtime factor) = processing time / audio duration; lower is better

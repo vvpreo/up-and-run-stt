@@ -93,7 +93,7 @@ def test_undecodable_audio_is_400(base_url, auth_headers, path, field):
         f"{base_url}{path}",
         headers=auth_headers,
         files={field: ("probe.wav", bytes(1024), "audio/wav")},
-        data={"model": "v3_e2e_ctc"},
+        data={"model": "whisper-1"},
         timeout=30,
     )
     assert r.status_code == 400, r.text

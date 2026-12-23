@@ -85,7 +85,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ci-models
-          key: models-${{ matrix.arch }}-v3_e2e_ctc-v1
+          key: models-${{ matrix.arch }}-${{ matrix.variant == 'cpu' && 'v4_e2e_rnnt' || 'v3_e2e_ctc' }}-v1
 
       - name: Build image
         uses: docker/build-push-action@v6

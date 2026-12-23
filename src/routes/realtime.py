@@ -580,7 +580,7 @@ async with client.realtime.connect(extra_query={"intent": "transcription"}) as c
         "type": "transcription",
         "audio": {"input": {
             "format": {"type": "audio/pcm", "rate": 24000},
-            "transcription": {"model": "v3_e2e_ctc", "language": "ru"},
+            "transcription": {"model": "v4_e2e_rnnt", "language": "ru"},
             "turn_detection": {"type": "server_vad", "silence_duration_ms": 600},
         }},
     })
