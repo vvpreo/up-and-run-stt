@@ -1,6 +1,6 @@
 [project]
 name = "up-and-run-stt"
-version = "3.0.0"
+version = "4.0.0"
 description = "Local Russian speech-to-text service (GigaAM, ONNX Runtime, CPU-only) with an OpenAI-compatible API"
 readme = "README.md"
 requires-python = ">=3.11"
